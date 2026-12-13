@@ -122,6 +122,77 @@ defmodule Peep.Storage.RustNIFTest do
     )
   end
 
+  # A small tags map of atoms, integers and short binaries is found by its
+  # pairs, without hashing or comparing its term. These check that the pairs
+  # tell apart whatever the terms do, and nothing else.
+  test "small tags maps that look alike stay distinct" do
+    counter = Metrics.counter("rustler.test.counter")
+
+    tags = [
+      %{tag: :a},
+      %{tag: "a"},
+      %{tag: ~c"a"},
+      %{tag: 97},
+      %{tag: <<97, 0>>},
+      %{tag: ""},
+      %{tag: 0},
+      %{tag: <<0>>},
+      %{tag: (1 <<< 63) - 1},
+      %{tag: 1 <<< 63},
+      %{tag: -(1 <<< 63)},
+      %{tag: -(1 <<< 63) - 1},
+      # On a 64-bit ERTS these two atoms' terms are the words 11 and 75.
+      %{tag: false},
+      %{tag: 11},
+      %{tag: true},
+      %{tag: 75},
+      %{a: 1},
+      %{b: 1},
+      %{a: :b},
+      %{b: :a},
+      %{a: 1, b: 2},
+      %{a: 2, b: 1},
+      %{a: 1, b: 2, c: 3, d: 4},
+      %{a: 1, b: 2, c: 3, d: 4, e: 5}
+    ]
+
+    check(
+      metrics: [counter],
+      ops: for(t <- tags ++ tags, do: {:insert, {counter, 1, t}}),
+      exp_metrics: %{counter => Map.new(tags, &{&1, 2})}
+    )
+  end
+
+  test "binary tag values of every size stay distinct" do
+    counter = Metrics.counter("rustler.test.counter")
+
+    # All zeros, all the same byte, and the latter with another last byte.
+    binaries =
+      for size <- 0..20, byte <- [0, ?a], last <- [byte, ?b] do
+        String.duplicate(<<byte>>, max(size - 1, 0)) <> binary_part(<<last>>, 0, min(size, 1))
+      end
+
+    tags = for binary <- Enum.uniq(binaries), do: %{a: binary, b: binary, c: binary, d: binary}
+
+    check(
+      metrics: [counter],
+      ops: for(t <- tags ++ tags, do: {:insert, {counter, 1, t}}),
+      exp_metrics: %{counter => Map.new(tags, &{&1, 2})}
+    )
+  end
+
+  test "a binary tag value is one series however it was built" do
+    counter = Metrics.counter("rustler.test.counter")
+    <<_, sub::binary-size(4), _>> = <<"xtdidx">>
+    shared = binary_part(String.duplicate("tdid", 100), 396, 4)
+
+    check(
+      metrics: [counter],
+      ops: for(tag <- ["tdid", sub, shared], do: {:insert, {counter, 1, %{tag: tag}}}),
+      exp_metrics: %{counter => %{%{tag: "tdid"} => 3}}
+    )
+  end
+
   test "prune_tags matches an exotic tag value" do
     counter = Metrics.counter("rustler.test.counter")
 

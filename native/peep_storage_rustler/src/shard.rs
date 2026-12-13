@@ -177,9 +177,9 @@ impl Batch<'_, '_> {
 
         let tag_id = match self.shard.tags.find(tags) {
             Ok(tag_id) => tag_id,
-            Err(hash) => self
+            Err(absent) => self
                 .shard
-                .with_upgraded(|shard| shard.tags.insert(hash, tags)),
+                .with_upgraded(|shard| shard.tags.insert(absent, tags)),
         };
 
         if let Some(cached) = self.tag_ids.get_mut(tag_idx) {
