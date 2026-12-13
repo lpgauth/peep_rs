@@ -1,11 +1,15 @@
 # Insert cost for Peep.Storage.RustNIF.
 #
-# Two events, each a Benchee input:
+# Four events, each a Benchee input:
 #
-#   mixed - a counter, a sum, a last_value and a distribution sharing one
-#           three-key tags map, picked at random from `--series` tags maps
-#   wide  - 13 distributions sharing the empty tags map, like a request's
-#           per-stage timings
+#   single - one counter with a one-key tags map, picked at random from 8. The
+#            work is small, so this is mostly the fixed cost of an insert
+#   pair   - a counter and a distribution sharing such a tags map, like a
+#            request's count and duration
+#   mixed  - a counter, a sum, a last_value and a distribution sharing one
+#            three-key tags map, picked at random from `--series` tags maps
+#   wide   - 13 distributions sharing the empty tags map, like a request's
+#            per-stage timings
 #
 # One iteration inserts 1,000 events built beforehand, so a single insert's
 # time stays well above the timer's resolution. Divide by 1,000 for one event.
@@ -19,7 +23,14 @@
 # To compare revisions, run each with `--save PATH --tag NAME`, then run the
 # last one with `--load PATH` as well.
 
-Mix.install([{:peep_rs, path: Path.expand("..", __DIR__)}, {:benchee, "~> 1.5"}])
+# Benchmark this checkout's NIF, not a release's precompiled one.
+System.put_env("PEEP_RS_BUILD", "1")
+
+Mix.install([
+  {:peep_rs, path: Path.expand("..", __DIR__)},
+  {:rustler, "~> 0.38", runtime: false},
+  {:benchee, "~> 1.5"}
+])
 
 alias Telemetry.Metrics
 
@@ -83,6 +94,15 @@ name = :insert_bench
   |> Enum.with_index()
   |> Enum.split(length(mixed_metrics))
 
+[counter, _sum, _gauge, dist] = mixed
+
+small_events = fn metrics ->
+  for _ <- 1..events do
+    tags_map = %{exchange: :rand.uniform(8)}
+    {{tags_map}, for({metric, id} <- metrics, do: {id, metric, :rand.uniform(1000), 0})}
+  end
+end
+
 tags_maps =
   List.to_tuple(for i <- 1..series, do: %{method: :get, route: "/items/#{i}", status: rem(i, 2)})
 
@@ -113,7 +133,12 @@ Benchee.run(
     "1,000 events" => &Insert.run(&1, storage)
   },
   [
-    inputs: %{"mixed" => mixed_events, "wide" => wide_events},
+    inputs: [
+      {"single", small_events.([counter])},
+      {"pair", small_events.([counter, dist])},
+      {"mixed", mixed_events},
+      {"wide", wide_events}
+    ],
     parallel: Keyword.get(opts, :parallel, 1),
     warmup: 1,
     time: 3

@@ -11,7 +11,14 @@
 # To compare revisions, run each with `--save PATH --tag NAME`, then run the
 # last one with `--load PATH` as well.
 
-Mix.install([{:peep_rs, path: Path.expand("..", __DIR__)}, {:benchee, "~> 1.5"}])
+# Benchmark this checkout's NIF, not a release's precompiled one.
+System.put_env("PEEP_RS_BUILD", "1")
+
+Mix.install([
+  {:peep_rs, path: Path.expand("..", __DIR__)},
+  {:rustler, "~> 0.38", runtime: false},
+  {:benchee, "~> 1.5"}
+])
 
 alias Telemetry.Metrics
 
