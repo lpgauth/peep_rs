@@ -1,29 +1,28 @@
 //! The storage's data, split by scheduler. A scheduler's shard holds the tags
 //! maps inserted on it and every metric's series under them, behind one lock:
 //!
-//! - An insert stores an event's samples through a `Batch`, which holds its
-//!   scheduler's shard under the upgradable lock. Upgradable locks exclude
-//!   each other, so one insert at a time stores into a shard, which is what
-//!   lets it add to a tally without an atomic add. They don't exclude
-//!   readers, so a scrape never holds up an insert into series that exist.
-//!   A new tags map or series takes the write lock, which the batch upgrades
-//!   to without releasing the shard, so no prune runs between interning a
-//!   tags map and storing its samples.
-//! - A prune removes tags maps and every metric's series under them while it
-//!   holds the write lock, so no insert stores under an id that is gone.
-//! - A scrape and `storage_size` read a shard under the read lock, so every
-//!   id they meet is still in the shard's tag table.
+//! - An insert stores an event's samples through a `Batch`, which owns its
+//!   scheduler's shard. One insert at a time stores into a shard, which is
+//!   what lets it add to a tally without an atomic add. Owning a shard
+//!   doesn't exclude its readers, so a scrape never holds up an insert into
+//!   series that exist. A new tags map or series waits for the readers to
+//!   leave, and the batch still owns the shard, so no prune runs between
+//!   interning a tags map and storing its samples.
+//! - A prune owns a shard while it removes tags maps and every metric's
+//!   series under them, so no insert stores under an id that is gone.
+//! - A scrape and `storage_size` read a shard, so every id they meet is
+//!   still in the shard's tag table.
 
 use crate::error::StorageError;
 use crate::ffi::TupleElements;
 use crate::metrics::{Kind, Metrics, Series, Stored};
+use crate::owned::{Owned, Owner, Reader};
 use crate::per_scheduler::PerScheduler;
 use crate::tags::{TagId, TagTable};
-use parking_lot::{RwLock, RwLockReadGuard, RwLockUpgradableReadGuard};
 use rustler::Term;
 
 pub struct Shards {
-    shards: PerScheduler<RwLock<Shard>>,
+    shards: PerScheduler<Owned<Shard>>,
 }
 
 /// One scheduler's tags maps and series.
@@ -36,7 +35,7 @@ impl Shards {
     pub fn new(metrics: &Metrics) -> Self {
         Shards {
             shards: PerScheduler::new(|| {
-                RwLock::new(Shard {
+                Owned::new(Shard {
                     tags: TagTable::new(),
                     series: Series::new(metrics),
                 })
@@ -52,24 +51,24 @@ impl Shards {
             .ok_or(StorageError::BadArgument("tag_results must be a tuple"))?;
 
         Ok(Batch {
-            shard: self.shards.current().upgradable_read(),
+            shard: self.shards.current().own(),
             tags,
             tag_ids: [UNRESOLVED; 8],
         })
     }
 
     /// Each scheduler's shard, locked for reading as the iterator reaches it.
-    pub fn readers(&self) -> impl Iterator<Item = RwLockReadGuard<'_, Shard>> {
+    pub fn readers(&self) -> impl Iterator<Item = Reader<'_, Shard>> {
         self.shards.iter().map(|shard| shard.read())
     }
 
     /// Removes every tags map matching one of `patterns`, and every metric's
     /// series under it.
     ///
-    /// Matching holds only the read lock, so a shard with no match never
-    /// blocks inserts. Ids are never reused, so the matches still name the
-    /// same tags maps once the write lock is held; one that a concurrent prune
-    /// removed in between is skipped.
+    /// Matching only reads a shard, so one with no match never blocks
+    /// inserts. Ids are never reused, so the matches still name the same tags
+    /// maps once the shard is owned; one that a concurrent prune removed in
+    /// between is skipped.
     pub fn prune(&self, patterns: &[Term]) {
         for shard in self.shards.iter() {
             let doomed = shard.read().tags.matching(patterns);
@@ -77,9 +76,10 @@ impl Shards {
                 continue;
             }
 
-            let mut shard = shard.write();
-            shard.series.remove(&doomed);
-            shard.tags.remove(&doomed);
+            shard.own().with_mut(|shard| {
+                shard.series.remove(&doomed);
+                shard.tags.remove(&doomed);
+            });
         }
     }
 
@@ -116,10 +116,10 @@ impl Shards {
 /// zero, so none gets this far.
 const UNRESOLVED: TagId = TagId::MAX;
 
-/// One event's samples being stored on one scheduler. Holds the scheduler's
-/// shard locked until dropped.
+/// One event's samples being stored on one scheduler. Owns the scheduler's
+/// shard until dropped.
 pub struct Batch<'s, 'a> {
-    shard: RwLockUpgradableReadGuard<'s, Shard>,
+    shard: Owner<'s, Shard>,
     tags: TupleElements<'a>,
     /// An event's metrics usually share a tags map, so each `tag_idx` is
     /// resolved to a `TagId` once. A `tag_idx` past the end is resolved per
@@ -152,7 +152,7 @@ impl Batch<'_, '_> {
     #[cold]
     #[inline(never)]
     fn insert<V: Stored>(&mut self, slot: usize, tag_id: TagId, value: V) {
-        self.shard.with_upgraded(|shard| {
+        self.shard.with_mut(|shard| {
             V::maps_mut(&mut shard.series)[slot].insert(tag_id, value);
         });
     }
@@ -177,9 +177,7 @@ impl Batch<'_, '_> {
 
         let tag_id = match self.shard.tags.find(tags) {
             Ok(tag_id) => tag_id,
-            Err(absent) => self
-                .shard
-                .with_upgraded(|shard| shard.tags.insert(absent, tags)),
+            Err(absent) => self.shard.with_mut(|shard| shard.tags.insert(absent, tags)),
         };
 
         if let Some(cached) = self.tag_ids.get_mut(tag_idx) {

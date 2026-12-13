@@ -12,8 +12,8 @@
 //! - `distribution`: distribution buckets, from registration to scrape.
 //! - `scrape`: merging series across schedulers into the maps Peep returns.
 //! - `resource`: the term a storage is handed to Elixir as.
-//! - `measurement`, `tally`, `per_scheduler`, `term_store`, `ffi`, `error`:
-//!   the pieces those share.
+//! - `measurement`, `tally`, `owned`, `per_scheduler`, `term_store`, `ffi`,
+//!   `error`: the pieces those share.
 
 // Never panic; handle our own errors, so we avoid poisoning write locks. Errors
 // should raise exceptions and detach :telemetry handlers.
@@ -30,6 +30,7 @@ mod error;
 mod ffi;
 mod measurement;
 mod metrics;
+mod owned;
 mod per_scheduler;
 mod resource;
 mod scrape;
