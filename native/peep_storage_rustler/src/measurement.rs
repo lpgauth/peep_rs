@@ -13,17 +13,21 @@ pub enum Measurement {
 }
 
 impl Measurement {
+    /// Tries each shape in turn rather than asking for the term's type first,
+    /// which only a rejected term needs.
+    #[inline]
     pub fn decode(term: Term) -> Result<Self, StorageError> {
-        match term.get_type() {
-            TermType::Integer => term
-                .decode()
-                .map(Measurement::Int)
-                .map_err(|_| StorageError::BadMeasurement("integer does not fit in 64 bits")),
-            TermType::Float => term_as_f64(term)
-                .map(Measurement::Float)
-                .ok_or(StorageError::BadMeasurement("float")),
-            _ => Err(StorageError::BadMeasurement("measurement must be a number")),
+        if let Ok(int) = term.decode() {
+            return Ok(Measurement::Int(int));
         }
+        if let Some(float) = term_as_f64(term) {
+            return Ok(Measurement::Float(float));
+        }
+
+        Err(StorageError::BadMeasurement(match term.get_type() {
+            TermType::Integer => "integer does not fit in 64 bits",
+            _ => "measurement must be a number",
+        }))
     }
 
     /// Bucket bounds are floats, so an integer above 2^53 is bucketed as the

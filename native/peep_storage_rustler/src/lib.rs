@@ -3,14 +3,17 @@
 //! This file holds the NIFs, each a few lines over the modules that own the
 //! data:
 //!
-//! - `tags`: the tags maps inserted on each scheduler, stored once under an id
-//!   and shared by every metric, and the locking that keeps inserts, prunes
-//!   and scrapes consistent.
-//! - `metrics`: each metric's series, keyed by tag id, one map per scheduler.
+//! - `shard`: the data split by scheduler, and the locking that keeps
+//!   inserts, prunes and scrapes consistent.
+//! - `tags`: the tags maps inserted on a scheduler, stored once under an id
+//!   and shared by every metric.
+//! - `metrics`: the registered metrics, and a scheduler's series of them,
+//!   keyed by tag id.
 //! - `distribution`: distribution buckets, from registration to scrape.
 //! - `scrape`: merging series across schedulers into the maps Peep returns.
-//! - `measurement`, `per_scheduler`, `term_store`, `ffi`, `error`: the
-//!   pieces those share.
+//! - `resource`: the term a storage is handed to Elixir as.
+//! - `measurement`, `tally`, `per_scheduler`, `term_store`, `ffi`, `error`:
+//!   the pieces those share.
 
 // Never panic; handle our own errors, so we avoid poisoning write locks. Errors
 // should raise exceptions and detach :telemetry handlers.
@@ -28,17 +31,24 @@ mod ffi;
 mod measurement;
 mod metrics;
 mod per_scheduler;
+mod resource;
 mod scrape;
+mod shard;
 mod tags;
+mod tally;
 mod term_store;
 
 use error::StorageError;
+use ffi::{list_cell, TupleElements};
 use metrics::Metrics;
+use rustler::sys::{enif_make_badarg, enif_raise_exception, ErlNifEnv, ErlNifTerm};
 use rustler::types::tuple::get_tuple;
-use rustler::{Atom, NifMap, Resource, ResourceArc, Term};
+use rustler::{Atom, Decoder, Encoder, Env, NifMap, NifResult, Term};
+use shard::Shards;
+use std::ffi::{c_int, c_uint};
 use std::mem::size_of;
+use std::panic::catch_unwind;
 use std::sync::OnceLock;
-use tags::TagTables;
 
 mod atoms {
     rustler::atoms! {
@@ -61,20 +71,13 @@ mod atoms {
     }
 }
 
-struct Storage {
+pub struct Storage {
     registered: OnceLock<Registered>,
 }
 
-#[rustler::resource_impl]
-impl Resource for Storage {}
-
-// parking_lot doesn't poison, so it can't assert this for us. Nothing inside a
-// critical section panics, so a guard can't drop mid-unwind.
-impl std::panic::RefUnwindSafe for Storage {}
-
 struct Registered {
-    tags: TagTables,
     metrics: Metrics,
+    shards: Shards,
 }
 
 impl Storage {
@@ -83,55 +86,107 @@ impl Storage {
     }
 }
 
-#[rustler::nif]
-fn new(_opts: Term) -> ResourceArc<Storage> {
-    ResourceArc::new(Storage {
-        registered: OnceLock::new(),
-    })
+impl<'a> Decoder<'a> for &'a Storage {
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        resource::get(term).ok_or(rustler::Error::BadArg)
+    }
 }
 
-// Decodes every metric and allocates its shards.
+fn load(env: Env, _load_info: Term) -> bool {
+    resource::open(env)
+}
+
+#[rustler::nif]
+fn new<'a>(env: Env<'a>, _opts: Term<'a>) -> Term<'a> {
+    let storage = Storage {
+        registered: OnceLock::new(),
+    };
+
+    resource::make(env, storage)
+}
+
+// Decodes every metric and allocates each scheduler's shard.
 #[rustler::nif(schedule = "DirtyCpu")]
 fn register_metrics(storage: &Storage, ids_to_metrics: Term) -> Result<Atom, rustler::Error> {
-    let registered = Registered {
-        tags: TagTables::new(),
-        metrics: Metrics::decode(ids_to_metrics)?,
-    };
+    let metrics = Metrics::decode(ids_to_metrics)?;
+    let shards = Shards::new(&metrics);
 
     storage
         .registered
-        .set(registered)
+        .set(Registered { metrics, shards })
         .map_err(|_| StorageError::AlreadyRegistered)?;
 
     Ok(rustler::types::atom::ok())
 }
 
-/// `metric` is unused here; it stays in the item shape because the ETS backends
-/// dispatch on it.
-#[rustler::nif]
 fn insert_metrics(
     storage: &Storage,
     tag_results: Term,
-    batch: Term,
-) -> Result<Atom, rustler::Error> {
-    let Registered { tags, metrics } = storage.registered()?;
-    let mut tags = tags.batch(tag_results)?;
+    mut batch: Term,
+) -> Result<(), StorageError> {
+    const BAD_ITEM: StorageError =
+        StorageError::BadArgument("batch items must be {id, metric, value, tag_idx} tuples");
 
-    let items = batch
-        .into_list_iterator()
-        .map_err(|_| StorageError::BadArgument("batch must be a list"))?;
+    let Registered { metrics, shards } = storage.registered()?;
+    let mut samples = shards.batch(tag_results)?;
 
-    for item in items {
-        // Avoids `Vec<Term>` allocations by `rustler::types::tuple::get_tuple`
-        let (id, _metric, value, tag_idx): (usize, Term, Term, usize) =
-            item.decode().map_err(|_| {
-                StorageError::BadArgument("batch items must be {id, metric, value, tag_idx} tuples")
-            })?;
+    while let Some((item, rest)) = list_cell(batch) {
+        // `metric` is unused here; it stays in the item shape because the ETS
+        // backends dispatch on it.
+        let [id, _metric, value, tag_idx] = TupleElements::new(item)
+            .and_then(|item| item.all())
+            .ok_or(BAD_ITEM)?;
+        let id = id.decode().map_err(|_| BAD_ITEM)?;
+        let tag_idx = tag_idx.decode().map_err(|_| BAD_ITEM)?;
 
-        metrics.record(&mut tags, id, value, tag_idx)?;
+        metrics.record(&mut samples, id, value, tag_idx)?;
+        batch = rest;
     }
 
-    Ok(rustler::types::atom::ok())
+    if batch.is_empty_list() {
+        Ok(())
+    } else {
+        Err(StorageError::BadArgument("batch must be a list"))
+    }
+}
+
+/// `insert_metrics/3`, which an event runs once, so what a call costs before
+/// it stores anything counts. Written out rather than generated by
+/// `#[rustler::nif]`, whose wrapper collects the arguments into a `Vec`.
+unsafe extern "C" fn insert_metrics_nif(
+    env: *mut ErlNifEnv,
+    _argc: c_int,
+    argv: *const ErlNifTerm,
+) -> ErlNifTerm {
+    let lifetime = ();
+    let env = Env::new(&lifetime, env);
+    // The arity the NIF is registered with below.
+    let [storage, tag_results, batch] = argv.cast::<[ErlNifTerm; 3]>().read();
+
+    let result = catch_unwind(|| {
+        let storage = resource::get(Term::new(env, storage)).ok_or(None)?;
+
+        insert_metrics(storage, Term::new(env, tag_results), Term::new(env, batch)).map_err(Some)
+    });
+
+    match result {
+        Ok(Ok(())) => rustler::types::atom::ok().as_c_arg(),
+        Ok(Err(None)) => enif_make_badarg(env.as_c_arg()),
+        Ok(Err(Some(error))) => enif_raise_exception(env.as_c_arg(), error.encode(env).as_c_arg()),
+        Err(_) => {
+            let reason = rustler::types::atom::nif_panicked().as_c_arg();
+            enif_raise_exception(env.as_c_arg(), reason)
+        }
+    }
+}
+
+rustler::codegen_runtime::inventory::submit! {
+    rustler::Nif {
+        name: c"insert_metrics".as_ptr(),
+        arity: 3,
+        flags: rustler::SchedulerFlags::Normal as c_uint,
+        raw_func: insert_metrics_nif,
+    }
 }
 
 #[derive(NifMap)]
@@ -142,15 +197,15 @@ struct StorageSize {
 
 #[rustler::nif(schedule = "DirtyCpu")]
 fn storage_size(storage: &Storage) -> StorageSize {
-    let Ok(Registered { tags, metrics }) = storage.registered() else {
+    let Ok(Registered { metrics, shards }) = storage.registered() else {
         return StorageSize { size: 0, memory: 0 };
     };
 
-    let (size, memory) = metrics.size();
+    let (size, memory) = shards.size();
 
     StorageSize {
         size,
-        memory: size_of::<Registered>() + tags.memory() + memory,
+        memory: size_of::<Registered>() + metrics.memory() + memory,
     }
 }
 
@@ -161,19 +216,24 @@ fn nif_get_all_metrics<'a>(
 ) -> Result<Term<'a>, rustler::Error> {
     let env = ids_to_metrics.get_env();
 
-    let Ok(Registered { tags, metrics }) = storage.registered() else {
+    let Ok(Registered { metrics, shards }) = storage.registered() else {
         return Ok(Term::map_new(env));
     };
 
     let metric_terms = get_tuple(ids_to_metrics)
         .map_err(|_| StorageError::BadArgument("ids_to_metrics must be a tuple"))?;
 
-    Ok(scrape::get_all_metrics(env, tags, metrics, &metric_terms)?)
+    Ok(scrape::get_all_metrics(
+        env,
+        shards,
+        metrics,
+        &metric_terms,
+    )?)
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
 fn prune_tags(storage: &Storage, patterns: Term) -> Result<Atom, rustler::Error> {
-    let Ok(Registered { tags, metrics }) = storage.registered() else {
+    let Ok(Registered { shards, .. }) = storage.registered() else {
         return Ok(rustler::types::atom::ok());
     };
 
@@ -185,9 +245,9 @@ fn prune_tags(storage: &Storage, patterns: Term) -> Result<Atom, rustler::Error>
         return Err(StorageError::BadTagsMap.into());
     }
 
-    tags.prune(&patterns, |doomed| metrics.remove(doomed));
+    shards.prune(&patterns);
 
     Ok(rustler::types::atom::ok())
 }
 
-rustler::init!("Elixir.Peep.Storage.RustNIF");
+rustler::init!("Elixir.Peep.Storage.RustNIF", load = load);

@@ -2,8 +2,9 @@
 //! encoded as Erlang maps.
 
 use crate::error::StorageError;
-use crate::metrics::{Merged, Metric, Metrics};
-use crate::tags::{IdMap, TagTables, TagsKey, TagsMap};
+use crate::metrics::{Kind, Merged, Metrics};
+use crate::shard::Shards;
+use crate::tags::{IdMap, TagsKey, TagsMap};
 use rustler::{Env, Term};
 
 /// For one scheduler, the caller-environment copy of each tags map a scrape
@@ -15,20 +16,20 @@ type TagCopies = IdMap<TagsKey>;
 /// series. `metric_terms` are the metrics Peep registered, in the same order.
 pub fn get_all_metrics<'a>(
     env: Env<'a>,
-    tags: &TagTables,
+    shards: &Shards,
     metrics: &Metrics,
     metric_terms: &[Term<'a>],
 ) -> Result<Term<'a>, StorageError> {
-    let mut copies: Vec<TagCopies> = (0..tags.len()).map(|_| TagCopies::default()).collect();
+    let mut copies: Vec<TagCopies> = (0..shards.len()).map(|_| TagCopies::default()).collect();
     let mut keys = Vec::new();
     let mut values = Vec::new();
 
-    for (metric_term, metric) in metric_terms.iter().zip(metrics.iter()) {
-        let merged = merge(env, tags, &mut copies, metric);
+    for (metric_term, kind) in metric_terms.iter().zip(metrics.kinds()) {
+        let merged = merge(env, shards, &mut copies, kind);
 
         if !merged.is_empty() {
             keys.push(*metric_term);
-            values.push(encode(env, metric, &merged)?);
+            values.push(encode(env, kind, &merged)?);
         }
     }
 
@@ -40,18 +41,18 @@ pub fn get_all_metrics<'a>(
 /// all but the first copy are then replaced by the first. That one copy keys
 /// the tags map in every metric's output, and finding it in `merged` takes a
 /// pointer comparison rather than `enif_is_identical`.
-fn merge(env: Env, tags: &TagTables, copies: &mut [TagCopies], metric: &Metric) -> TagsMap<Merged> {
+fn merge(env: Env, shards: &Shards, copies: &mut [TagCopies], kind: &Kind) -> TagsMap<Merged> {
     let mut merged: TagsMap<Merged> =
-        TagsMap::with_capacity_and_hasher(metric.largest_shard(), Default::default());
+        TagsMap::with_capacity_and_hasher(shards.largest(kind), Default::default());
 
-    for (reader, copies) in tags.readers().zip(copies.iter_mut()) {
-        metric.scan(&reader, |tag_id, sample| {
+    for (shard, copies) in shards.readers().zip(copies.iter_mut()) {
+        shard.series.scan(kind, |tag_id, sample| {
             let copy = copies.get(&tag_id).copied();
             let key = match copy {
                 Some(copy) => copy,
-                // Pruning removes an id from the metrics and the table
-                // together, under the table's write lock, so this never skips.
-                None => match reader.get(tag_id) {
+                // Pruning removes an id from the series and the table
+                // together, under the shard's write lock, so this never skips.
+                None => match shard.tags.get(tag_id) {
                     Some(key) => key,
                     None => return,
                 },
@@ -69,7 +70,7 @@ fn merge(env: Env, tags: &TagTables, copies: &mut [TagCopies], metric: &Metric) 
                 }
                 hashbrown::hash_map::RawEntryMut::Vacant(entry) => {
                     let copy = copy.unwrap_or_else(|| {
-                        let copy = reader.copy(env, &key);
+                        let copy = shard.tags.copy(env, &key);
                         copies.insert(tag_id, copy);
                         copy
                     });
@@ -84,10 +85,10 @@ fn merge(env: Env, tags: &TagTables, copies: &mut [TagCopies], metric: &Metric) 
 
 fn encode<'a>(
     env: Env<'a>,
-    metric: &Metric,
+    kind: &Kind,
     merged: &TagsMap<Merged>,
 ) -> Result<Term<'a>, StorageError> {
-    let mut encoder = metric.encoder(env);
+    let mut encoder = kind.encoder(env);
     let mut keys = Vec::with_capacity(merged.len());
     let mut values = Vec::with_capacity(merged.len());
 

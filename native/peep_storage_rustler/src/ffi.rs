@@ -2,7 +2,8 @@
 //! crate needs.
 
 use rustler::sys::{
-    enif_get_double, enif_get_tuple, enif_is_identical, enif_system_info, ErlNifSysInfo, ErlNifTerm,
+    enif_get_double, enif_get_list_cell, enif_get_tuple, enif_is_identical, enif_system_info,
+    ErlNifSysInfo, ErlNifTerm,
 };
 use rustler::{Env, Term};
 use std::mem::size_of;
@@ -29,6 +30,22 @@ pub fn term_as_f64(term: Term) -> Option<f64> {
     let found =
         unsafe { enif_get_double(term.get_env().as_c_arg(), term.as_c_arg(), &mut value) } == 1;
     found.then_some(value)
+}
+
+/// A list's head and tail. `None` both for the empty list and for a term
+/// that isn't a list, which `Term::is_empty_list` tells apart.
+///
+/// Walking a list with this skips the `enif_is_list` that Rustler's
+/// `ListIterator` starts with, and its panic at an improper tail.
+#[inline]
+pub fn list_cell<'a>(list: Term<'a>) -> Option<(Term<'a>, Term<'a>)> {
+    let env = list.get_env();
+    let mut head = ErlNifTerm::default();
+    let mut tail = ErlNifTerm::default();
+    let found =
+        unsafe { enif_get_list_cell(env.as_c_arg(), list.as_c_arg(), &mut head, &mut tail) };
+
+    (found == 1).then(|| unsafe { (Term::new(env, head), Term::new(env, tail)) })
 }
 
 /// A tuple's elements, read in place rather than collected into a `Vec` as
@@ -60,5 +77,11 @@ impl<'a> TupleElements<'a> {
     pub fn get(&self, index: usize) -> Option<Term<'a>> {
         let element = *self.elements.get(index)?;
         Some(unsafe { Term::new(self.env, element) })
+    }
+
+    /// Every element, if there are `N` of them.
+    pub fn all<const N: usize>(&self) -> Option<[Term<'a>; N]> {
+        let elements: [ErlNifTerm; N] = self.elements.try_into().ok()?;
+        Some(elements.map(|element| unsafe { Term::new(self.env, element) }))
     }
 }

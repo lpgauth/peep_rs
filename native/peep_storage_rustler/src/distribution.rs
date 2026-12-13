@@ -3,9 +3,9 @@
 
 use crate::atoms;
 use crate::error::StorageError;
+use crate::tally::{Count, Total};
 use rustler::{Encoder as _, Env, Term};
 use std::mem::size_of;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// A distribution's finite buckets, each the exclusive boundary its values
@@ -71,29 +71,30 @@ impl Layouts {
 /// One series' counts: one per bucket, the overflow bucket last, and the sum
 /// of the values recorded.
 pub struct Cell {
-    buckets: Box<[AtomicU64]>,
-    sum: AtomicI64,
+    buckets: Box<[Count]>,
+    sum: Total,
 }
 
 impl Cell {
     pub fn new(layout: &Layout) -> Self {
         Cell {
             buckets: (0..=layout.boundaries.len())
-                .map(|_| AtomicU64::new(0))
+                .map(|_| Count::new(0))
                 .collect(),
-            sum: AtomicI64::new(0),
+            sum: Total::new(0),
         }
     }
 
     /// Records a value, given as the float it is bucketed by and the integer
     /// it adds to the sum.
+    #[inline]
     pub fn record(&self, layout: &Layout, (value, rounded): (f64, i64)) {
-        self.buckets[layout.bucket(value)].fetch_add(1, Ordering::Relaxed);
-        self.sum.fetch_add(rounded, Ordering::Relaxed);
+        self.buckets[layout.bucket(value)].add(1);
+        self.sum.add(rounded);
     }
 
     pub fn heap_size(&self) -> usize {
-        self.buckets.len() * size_of::<AtomicU64>()
+        self.buckets.len() * size_of::<Count>()
     }
 }
 
@@ -106,20 +107,16 @@ pub struct Totals {
 impl Totals {
     pub fn new(cell: &Cell) -> Self {
         Totals {
-            buckets: cell
-                .buckets
-                .iter()
-                .map(|count| count.load(Ordering::Relaxed))
-                .collect(),
-            sum: cell.sum.load(Ordering::Relaxed),
+            buckets: cell.buckets.iter().map(Count::get).collect(),
+            sum: cell.sum.get(),
         }
     }
 
     pub fn add(&mut self, cell: &Cell) {
         for (total, count) in self.buckets.iter_mut().zip(cell.buckets.iter()) {
-            *total = total.wrapping_add(count.load(Ordering::Relaxed));
+            *total = total.wrapping_add(count.get());
         }
-        self.sum = self.sum.wrapping_add(cell.sum.load(Ordering::Relaxed));
+        self.sum = self.sum.wrapping_add(cell.sum.get());
     }
 }
 
