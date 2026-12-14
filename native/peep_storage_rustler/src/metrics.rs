@@ -9,7 +9,7 @@ use crate::distribution::{self, Layout, Layouts, Totals};
 use crate::error::StorageError;
 use crate::measurement::Measurement;
 use crate::shard::Batch;
-use crate::tags::{entry_size, IdMap, TagId, TagIds};
+use crate::tags::{entry_size, IdMap, TagId, TagIds, TAG_ID_BITS};
 use crate::tally::Total;
 use parking_lot::Mutex;
 use rustler::types::tuple::get_tuple;
@@ -135,11 +135,20 @@ impl Kind {
             *slots += 1;
             *slots - 1
         };
+        let next_total = |slots: &mut usize| {
+            let slot = next(slots);
+
+            if slot < MAX_TOTALS {
+                Ok(slot)
+            } else {
+                Err(StorageError::BadArgument("too many metrics"))
+            }
+        };
 
         if struct_name == atoms::metric_counter() {
-            Ok(Kind::Counter(next(&mut slots.totals)))
+            Ok(Kind::Counter(next_total(&mut slots.totals)?))
         } else if struct_name == atoms::metric_sum() {
-            Ok(Kind::Sum(next(&mut slots.totals)))
+            Ok(Kind::Sum(next_total(&mut slots.totals)?))
         } else if struct_name == atoms::metric_last_value() {
             Ok(Kind::LastValue(next(&mut slots.last_values)))
         } else if struct_name == atoms::metric_distribution() {
@@ -166,57 +175,195 @@ impl Kind {
     }
 }
 
-/// One scheduler's series of every metric: for each type of value, a map per
-/// metric storing that type, at the slot in the metric's `Kind`.
+/// One scheduler's series of every metric: one table of the counters' and
+/// sums' series, and for each other type of value, a map per metric storing
+/// that type. A metric's `Kind` holds its slot among the metrics that store
+/// the same type.
 pub struct Series {
-    totals: Box<[IdMap<Total>]>,
+    totals: TotalTable,
     last_values: Box<[IdMap<LastValue>]>,
     distributions: Box<[IdMap<distribution::Cell>]>,
 }
 
-/// A series' value, which selects the maps of `Series` it is stored in.
+/// A series' value, which selects where in `Series` it is stored.
 pub trait Stored: Sized {
-    fn maps(series: &Series) -> &[IdMap<Self>];
+    fn find(series: &Series, slot: usize, tag_id: TagId) -> Option<&Self>;
 
-    fn maps_mut(series: &mut Series) -> &mut [IdMap<Self>];
-
-    /// The memory the value owns outside itself.
-    fn heap_size(&self) -> usize {
-        0
-    }
+    /// Stores the value of a series that `find` did not find.
+    fn insert(self, series: &mut Series, slot: usize, tag_id: TagId);
 }
 
 impl Stored for Total {
-    fn maps(series: &Series) -> &[IdMap<Self>] {
-        &series.totals
+    #[inline]
+    fn find(series: &Series, slot: usize, tag_id: TagId) -> Option<&Self> {
+        series.totals.find(slot, tag_id)
     }
 
-    fn maps_mut(series: &mut Series) -> &mut [IdMap<Self>] {
-        &mut series.totals
+    fn insert(self, series: &mut Series, slot: usize, tag_id: TagId) {
+        series.totals.insert(slot, tag_id, self);
     }
 }
 
 impl Stored for LastValue {
-    fn maps(series: &Series) -> &[IdMap<Self>] {
-        &series.last_values
+    #[inline]
+    fn find(series: &Series, slot: usize, tag_id: TagId) -> Option<&Self> {
+        series.last_values[slot].get(&tag_id)
     }
 
-    fn maps_mut(series: &mut Series) -> &mut [IdMap<Self>] {
-        &mut series.last_values
+    fn insert(self, series: &mut Series, slot: usize, tag_id: TagId) {
+        series.last_values[slot].insert(tag_id, self);
     }
 }
 
 impl Stored for distribution::Cell {
-    fn maps(series: &Series) -> &[IdMap<Self>] {
-        &series.distributions
+    #[inline]
+    fn find(series: &Series, slot: usize, tag_id: TagId) -> Option<&Self> {
+        series.distributions[slot].get(&tag_id)
     }
 
-    fn maps_mut(series: &mut Series) -> &mut [IdMap<Self>] {
-        &mut series.distributions
+    fn insert(self, series: &mut Series, slot: usize, tag_id: TagId) {
+        series.distributions[slot].insert(tag_id, self);
+    }
+}
+
+/// A counter's or a sum's series.
+struct Entry {
+    /// The metric's slot above `TAG_ID_BITS`, and the tags map's id below.
+    key: u64,
+    total: Total,
+}
+
+const VACANT: u64 = u64::MAX;
+
+/// The most slots a `TotalTable` has keys for. The last one would make `VACANT`.
+const MAX_TOTALS: usize = (1 << (u64::BITS - TAG_ID_BITS)) - 1;
+
+const MIN_ENTRIES: usize = 16;
+
+/// Every counter's and sum's series on one scheduler: a hash table probed
+/// linearly and at most half full, so that finding a series usually reads
+/// one cache line of it. A map per metric reads three: the map, its control
+/// bytes and a bucket.
+#[repr(C)]
+struct TotalTable {
+    /// None, or a power of two of them.
+    entries: Box<[Entry]>,
+    len: usize,
+    /// The tag ids each slot has a series under, which is how a scrape finds
+    /// a metric's series.
+    ids: Box<[Vec<TagId>]>,
+}
+
+impl TotalTable {
+    fn new(slots: usize) -> Self {
+        TotalTable {
+            entries: Box::default(),
+            len: 0,
+            ids: (0..slots).map(|_| Vec::new()).collect(),
+        }
     }
 
-    fn heap_size(&self) -> usize {
-        distribution::Cell::heap_size(self)
+    #[inline]
+    fn key(slot: usize, tag_id: TagId) -> u64 {
+        (slot as u64) << TAG_ID_BITS | tag_id
+    }
+
+    /// Where the search for a key starts, before masking. Slots and tag ids
+    /// count up from zero, so this spreads them.
+    #[inline]
+    fn home(key: u64) -> usize {
+        let product = u128::from(key) * 0x9E37_79B9_7F4A_7C15;
+
+        ((product as u64) ^ ((product >> 64) as u64)) as usize
+    }
+
+    #[inline]
+    fn find(&self, slot: usize, tag_id: TagId) -> Option<&Total> {
+        let key = Self::key(slot, tag_id);
+        let mask = self.entries.len().wrapping_sub(1);
+        let mut index = Self::home(key) & mask;
+
+        // A table with no entries has none at any index.
+        while let Some(entry) = self.entries.get(index) {
+            if entry.key == key {
+                return Some(&entry.total);
+            }
+            if entry.key == VACANT {
+                return None;
+            }
+            index = (index + 1) & mask;
+        }
+        None
+    }
+
+    fn insert(&mut self, slot: usize, tag_id: TagId, total: Total) {
+        if 2 * (self.len + 1) > self.entries.len() {
+            let grown = (2 * self.entries.len()).max(MIN_ENTRIES);
+            let entries = std::mem::replace(&mut self.entries, Self::vacant(grown));
+
+            for entry in entries
+                .into_vec()
+                .into_iter()
+                .filter(|entry| entry.key != VACANT)
+            {
+                self.place(entry);
+            }
+        }
+
+        self.place(Entry {
+            key: Self::key(slot, tag_id),
+            total,
+        });
+        self.len += 1;
+        self.ids[slot].push(tag_id);
+    }
+
+    /// Puts `entry` in a table that has room for it.
+    fn place(&mut self, entry: Entry) {
+        let mask = self.entries.len() - 1;
+        let mut index = Self::home(entry.key) & mask;
+
+        while self.entries[index].key != VACANT {
+            index = (index + 1) & mask;
+        }
+        self.entries[index] = entry;
+    }
+
+    /// Rebuilds the table from the series that aren't under the doomed ids.
+    /// Linear probing finds a series only if no entry before it was vacated.
+    fn remove(&mut self, doomed: &TagIds) {
+        for ids in self.ids.iter_mut() {
+            ids.retain(|tag_id| !doomed.contains(tag_id));
+        }
+
+        let kept: Vec<Entry> = std::mem::take(&mut self.entries)
+            .into_vec()
+            .into_iter()
+            .filter(|entry| entry.key != VACANT)
+            .filter(|entry| !doomed.contains(&(entry.key & ((1 << TAG_ID_BITS) - 1))))
+            .collect();
+
+        self.len = kept.len();
+        if self.len > 0 {
+            self.entries = Self::vacant((2 * self.len).next_power_of_two().max(MIN_ENTRIES));
+            kept.into_iter().for_each(|entry| self.place(entry));
+        }
+    }
+
+    fn vacant(len: usize) -> Box<[Entry]> {
+        (0..len)
+            .map(|_| Entry {
+                key: VACANT,
+                total: Total::new(0),
+            })
+            .collect()
+    }
+
+    /// Per series rather than by allocated entries, as `entry_size` counts.
+    fn memory(&self) -> usize {
+        let ids: usize = self.ids.iter().map(Vec::len).sum();
+
+        size_of_val(&*self.ids) + self.len * size_of::<Entry>() + ids * size_of::<TagId>()
     }
 }
 
@@ -227,7 +374,7 @@ impl Series {
         }
 
         Series {
-            totals: maps(metrics.slots.totals),
+            totals: TotalTable::new(metrics.slots.totals),
             last_values: maps(metrics.slots.last_values),
             distributions: maps(metrics.slots.distributions),
         }
@@ -237,8 +384,10 @@ impl Series {
     pub fn scan(&self, kind: &Kind, mut f: impl FnMut(TagId, Sample)) {
         match kind {
             Kind::Counter(slot) | Kind::Sum(slot) => {
-                for (tag_id, total) in &self.totals[*slot] {
-                    f(*tag_id, Sample::Count(total.get()));
+                for tag_id in &self.totals.ids[*slot] {
+                    if let Some(total) = self.totals.find(*slot, *tag_id) {
+                        f(*tag_id, Sample::Count(total.get()));
+                    }
                 }
             }
             Kind::LastValue(slot) => {
@@ -257,7 +406,7 @@ impl Series {
     /// The number of series of a metric.
     pub fn count(&self, kind: &Kind) -> usize {
         match kind {
-            Kind::Counter(slot) | Kind::Sum(slot) => self.totals[*slot].len(),
+            Kind::Counter(slot) | Kind::Sum(slot) => self.totals.ids[*slot].len(),
             Kind::LastValue(slot) => self.last_values[*slot].len(),
             Kind::Distribution(slot, _) => self.distributions[*slot].len(),
         }
@@ -278,30 +427,30 @@ impl Series {
             }
         }
 
-        remove(&mut self.totals, doomed);
+        self.totals.remove(doomed);
         remove(&mut self.last_values, doomed);
         remove(&mut self.distributions, doomed);
     }
 
     /// The number of series, and the memory they and their maps take.
     pub fn size(&self) -> (usize, usize) {
-        fn size<V: Stored>(maps: &[IdMap<V>]) -> (usize, usize) {
+        fn size<V>(maps: &[IdMap<V>], heap_size: impl Fn(&V) -> usize) -> (usize, usize) {
             let mut series = 0;
             let mut memory = std::mem::size_of_val(maps);
 
             for map in maps {
                 series += map.len();
                 memory += map.len() * entry_size::<TagId, V>();
-                memory += map.values().map(V::heap_size).sum::<usize>();
+                memory += map.values().map(&heap_size).sum::<usize>();
             }
 
             (series, memory)
         }
 
         let sizes = [
-            size(&self.totals),
-            size(&self.last_values),
-            size(&self.distributions),
+            (self.totals.len, self.totals.memory()),
+            size(&self.last_values, |_| 0),
+            size(&self.distributions, distribution::Cell::heap_size),
         ];
 
         sizes.iter().fold((0, 0), |(series, memory), size| {

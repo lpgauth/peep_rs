@@ -142,7 +142,7 @@ impl Batch<'_, '_> {
     ) -> Result<(), StorageError> {
         let tag_id = self.tag_id(tag_idx)?;
 
-        match V::maps(&self.shard.series)[slot].get(&tag_id) {
+        match V::find(&self.shard.series, slot, tag_id) {
             Some(value) => apply(value, sample),
             None => self.insert(slot, tag_id, make(sample)),
         }
@@ -152,9 +152,8 @@ impl Batch<'_, '_> {
     #[cold]
     #[inline(never)]
     fn insert<V: Stored>(&mut self, slot: usize, tag_id: TagId, value: V) {
-        self.shard.with_mut(|shard| {
-            V::maps_mut(&mut shard.series)[slot].insert(tag_id, value);
-        });
+        self.shard
+            .with_mut(|shard| value.insert(&mut shard.series, slot, tag_id));
     }
 
     /// The id of the event's tags map at `tag_idx`, interning it if it is new.
@@ -177,7 +176,9 @@ impl Batch<'_, '_> {
 
         let tag_id = match self.shard.tags.find(tags) {
             Ok(tag_id) => tag_id,
-            Err(absent) => self.shard.with_mut(|shard| shard.tags.insert(absent, tags)),
+            Err(absent) => self
+                .shard
+                .with_mut(|shard| shard.tags.insert(absent, tags))?,
         };
 
         if let Some(cached) = self.tag_ids.get_mut(tag_idx) {

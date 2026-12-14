@@ -7,6 +7,7 @@
 //!
 //! A table is part of its scheduler's shard, whose lock guards it.
 
+use crate::error::StorageError;
 use crate::ffi::{map_pairs, term_bits, terms_identical};
 use crate::term_store::TermStore;
 use hashbrown::hash_map::HashMap;
@@ -19,6 +20,10 @@ use std::mem::size_of;
 
 /// Identifies a tags map within one scheduler's tag table.
 pub type TagId = u64;
+
+/// The bits an id takes. A table hands out about a million million ids, and
+/// then stores no new tags map.
+pub const TAG_ID_BITS: u32 = 40;
 
 /// A map keyed by `TagId`.
 pub type IdMap<V> = HashMap<TagId, V, IdHashBuilder>;
@@ -252,7 +257,11 @@ impl TagTable {
     }
 
     /// Stores a tags map that `find` did not find.
-    pub fn insert(&mut self, absent: Absent, tags: Term) -> TagId {
+    pub fn insert(&mut self, absent: Absent, tags: Term) -> Result<TagId, StorageError> {
+        if self.next_id >> TAG_ID_BITS != 0 {
+            return Err(StorageError::BadArgument("no id left for a new tags map"));
+        }
+
         // A scrape merges the schedulers' tags maps by their hashes.
         let hash = match absent {
             Absent::Flat(_) => tags.hash_internal(0),
@@ -270,7 +279,7 @@ impl TagTable {
             Absent::Deep(_) => self.ids.insert(key, tag_id),
         };
         self.tags.insert(tag_id, key);
-        tag_id
+        Ok(tag_id)
     }
 
     pub fn get(&self, tag_id: TagId) -> Option<TagsKey> {
